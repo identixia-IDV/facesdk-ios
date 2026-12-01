@@ -121,6 +121,9 @@ public final class ActiveLivenessSession: ObservableObject {
     private var lastPublishedAt: TimeInterval = 0
     private var lastPublishedKey = ""
     private var lastDetectAt: TimeInterval = 0
+    /// Latest snapshot waiting for a coalesced UI flush (so the ring never stalls mid-move).
+    private var pendingPublish: ActiveLivenessState?
+    private var flushScheduled = false
 
     public init(policy: ActiveLivenessPolicy = .default) {
         self.policy = policy
@@ -165,6 +168,11 @@ public final class ActiveLivenessSession: ObservableObject {
         detectSeconds = 0
         detectFrames = 0
         gateStartedAt = 0
+        pendingPublish = nil
+        flushScheduled = false
+        lastPublishedAt = 0
+        lastPublishedKey = ""
+        lastDetectAt = 0
         resetAttempt()
         publish()
     }
@@ -827,14 +835,41 @@ public final class ActiveLivenessSession: ObservableObject {
         let next = snapshot()
         let key = publishKey(next)
         let at = now()
-        // Progress ticks every frame and must not defeat coalescing — that is what left the
-        // main thread in SwiftUI body updates until FrontBoard's 0x8BADF00D watchdog fired.
+        pendingPublish = next
+
+        // Phase / guidance / ~4% progress buckets are significant. Raw per-frame progress
+        // still must not hit SwiftUI at camera rate (SE scene-update watchdog), but the
+        // ring has to advance with the subject — so deferrals always flush the latest.
         let significant = key != lastPublishedKey
-        if significant {
-            if at - lastPublishedAt < 0.03 { return next }
-        } else if at - lastPublishedAt < 0.12 {
+        let minGap: TimeInterval = significant ? 0.05 : 0.14
+        if at - lastPublishedAt < minGap {
+            schedulePublishFlush(after: minGap - (at - lastPublishedAt))
             return next
         }
+        flushPublish(next, key: key, at: at)
+        return next
+    }
+
+    private func schedulePublishFlush(after delay: TimeInterval) {
+        guard !flushScheduled else { return }
+        flushScheduled = true
+        let wait = max(delay, 0.01)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self else { return }
+            self.flushScheduled = false
+            guard let pending = self.pendingPublish else { return }
+            let at = self.now()
+            let key = self.publishKey(pending)
+            if at - self.lastPublishedAt < 0.045 {
+                self.schedulePublishFlush(after: 0.045 - (at - self.lastPublishedAt))
+                return
+            }
+            self.flushPublish(pending, key: key, at: at)
+        }
+    }
+
+    private func flushPublish(_ next: ActiveLivenessState, key: String, at: TimeInterval) {
+        pendingPublish = nil
         lastPublishedKey = key
         lastPublishedAt = at
         if Thread.isMainThread {
@@ -842,18 +877,21 @@ public final class ActiveLivenessSession: ObservableObject {
         } else {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                // Drop stale snapshots if a newer publish already landed.
-                if self.lastPublishedAt > at { return }
-                self.state = next
+                // Prefer a newer pending snapshot if one landed while hopping to main.
+                let delivered = self.pendingPublish ?? next
+                self.pendingPublish = nil
+                self.lastPublishedKey = self.publishKey(delivered)
+                self.state = delivered
             }
         }
-        return next
     }
 
-    /// Phase / guidance / gate identity only. Fine progress is rate-limited, not keyed.
+    /// Phase / guidance / gate, plus coarse progress so the ring moves with the subject.
     private func publishKey(_ next: ActiveLivenessState) -> String {
         let outcomes = next.outcomes.map { String(describing: $0) }.joined(separator: ",")
-        return "\(next.phase)|\(next.guidance)|\(next.gate)|\(next.currentIndex)|\(next.failure)|\(outcomes)"
+        let progressBucket = Int((next.progress * 25).rounded())
+        return "\(next.phase)|\(next.guidance)|\(next.gate)|\(next.currentIndex)|\(next.failure)|"
+            + "\(outcomes)|\(progressBucket)"
     }
 
     /// One stage of the attempt, with how long it actually took.

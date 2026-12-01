@@ -238,7 +238,7 @@ public struct ActiveLivenessOverlay: View {
                     }
                 }
             }
-            .animation(.easeInOut(duration: 0.42), value: state.progress)
+            .animation(.easeInOut(duration: 0.16), value: state.progress)
             .onAppear {
                 haloing = true
                 chasing = true
