@@ -157,9 +157,74 @@ public struct ActiveLivenessFlow: View {
     }
 
     private var ready: Bool { sdkStatus == .ready }
-    private var state: ActiveLivenessState { controller.state }
 
     public var body: some View {
+        // Live state stays inside ObservedObject children so CameraSurface is not
+        // rebuilt on every progress tick (SE-class scene-update watchdog).
+        ActiveLivenessFlowSurface(
+            controller: controller,
+            permission: permission,
+            ready: ready,
+            sdkStatus: sdkStatus,
+            allowLensSwitch: allowLensSwitch,
+            onRestart: {
+                delivered = false
+                controller.restart()
+            },
+            onFlip: {
+                delivered = false
+                controller.flipLens()
+            }
+        )
+        .ignoresSafeArea()
+        .onReceive(IdentixiaFaceSdk.statusPublisher) { sdkStatus = $0 }
+        .onChange(of: permission.granted) { _ in startIfPossible() }
+        .onChange(of: sdkStatus) { _ in startIfPossible() }
+        .onAppear { startIfPossible() }
+        .onDisappear { controller.end() }
+        .onReceive(controller.statePublisher.map(\.phase).removeDuplicates()) { phase in
+            deliver(phase)
+        }
+    }
+
+    private func startIfPossible() {
+        guard permission.granted, ready else { return }
+        delivered = false
+        controller.begin()
+    }
+
+    private func deliver(_ phase: ActivePhase) {
+        guard phase == .passed || phase == .failed, !delivered else { return }
+        delivered = true
+        let result = controller.result()
+        if result.failure == .cancelled {
+            onOutcome(.cancelled)
+        } else {
+            onOutcome(.success(result))
+            if autoRestart, !result.passed {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    delivered = false
+                    controller.restart()
+                }
+            }
+        }
+    }
+}
+
+/// Camera + chrome that observe ``ActiveLivenessController`` without invalidating the host.
+private struct ActiveLivenessFlowSurface: View {
+    @ObservedObject var controller: ActiveLivenessController
+    @ObservedObject var permission: CameraPermission
+    let ready: Bool
+    let sdkStatus: SdkStatus
+    let allowLensSwitch: Bool
+    let onRestart: () -> Void
+    let onFlip: () -> Void
+
+    private var state: ActiveLivenessState { controller.state }
+
+    var body: some View {
         CameraSurface(
             controller: controller.camera,
             reticle: .none,
@@ -176,13 +241,6 @@ public struct ActiveLivenessFlow: View {
                 CameraBlockedPanel(onRequest: permission.request)
             }
         }
-        .ignoresSafeArea()
-        .onReceive(IdentixiaFaceSdk.statusPublisher) { sdkStatus = $0 }
-        .onChange(of: permission.granted) { _ in startIfPossible() }
-        .onChange(of: sdkStatus) { _ in startIfPossible() }
-        .onAppear { startIfPossible() }
-        .onDisappear { controller.end() }
-        .onChange(of: state.phase) { phase in deliver(phase) }
     }
 
     @ViewBuilder
@@ -210,10 +268,7 @@ public struct ActiveLivenessFlow: View {
                 ActiveLivenessCallout(state: state, mirrored: controller.lens == .front)
                 HStack(spacing: 14) {
                     if state.isFinished {
-                        Button {
-                            delivered = false
-                            controller.restart()
-                        } label: {
+                        Button(action: onRestart) {
                             Label("Try again", systemImage: "arrow.clockwise")
                         }
                         .buttonStyle(.borderedProminent)
@@ -228,40 +283,14 @@ public struct ActiveLivenessFlow: View {
                     if allowLensSwitch, !state.isFinished {
                         GlassIconButton(
                             systemImage: "arrow.triangle.2.circlepath.camera",
-                            label: "Switch camera"
-                        ) {
-                            delivered = false
-                            controller.flipLens()
-                        }
+                            label: "Switch camera",
+                            action: onFlip
+                        )
                     }
                 }
             }
             .padding(.bottom, 32)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func startIfPossible() {
-        guard permission.granted, ready else { return }
-        delivered = false
-        controller.begin()
-    }
-
-    private func deliver(_ phase: ActivePhase) {
-        guard phase == .passed || phase == .failed, !delivered else { return }
-        delivered = true
-        let result = controller.result()
-        if result.failure == .cancelled {
-            onOutcome(.cancelled)
-        } else {
-            onOutcome(.success(result))
-            if autoRestart, !result.passed {
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 2_500_000_000)
-                    delivered = false
-                    controller.restart()
-                }
-            }
-        }
     }
 }

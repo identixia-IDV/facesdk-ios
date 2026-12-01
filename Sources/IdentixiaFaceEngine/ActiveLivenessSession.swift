@@ -120,12 +120,14 @@ public final class ActiveLivenessSession: ObservableObject {
 
     private var lastPublishedAt: TimeInterval = 0
     private var lastPublishedKey = ""
+    private var lastDetectAt: TimeInterval = 0
 
     public init(policy: ActiveLivenessPolicy = .default) {
         self.policy = policy
+        // Align is framing only. Quality/liveness here is what burned SE-class devices.
         alignOptions = DetectOptions(
             wantLiveness: false,
-            wantQuality: true,
+            wantQuality: false,
             wantPose: true,
             wantExpression: false
         )
@@ -206,12 +208,26 @@ public final class ActiveLivenessSession: ObservableObject {
         }
 
         let options: DetectOptions
+        let minGap: TimeInterval
         switch phase {
-        case .aligning: options = alignOptions
-        case .scoring: options = gateOptions
-        case .challenging: options = challengeOptions
-        default: return snapshot()
+        case .aligning:
+            options = alignOptions
+            minGap = 0.08
+        case .scoring:
+            options = gateOptions
+            // Passive gate is expensive; a few well-spaced samples beat a thermal runaway.
+            minGap = 0.22
+        case .challenging:
+            options = challengeOptions
+            minGap = policy.scoresDuringChallenges ? 0.16 : 0.08
+        default:
+            return snapshot()
         }
+        if at - lastDetectAt < minGap {
+            return snapshot()
+        }
+        lastDetectAt = at
+
         let began = ProcessInfo.processInfo.systemUptime
         let faces = (try? FaceDetector.detectBlocking(image, options: options)) ?? []
         detectSeconds += ProcessInfo.processInfo.systemUptime - began
@@ -811,10 +827,12 @@ public final class ActiveLivenessSession: ObservableObject {
         let next = snapshot()
         let key = publishKey(next)
         let at = now()
-        // Keep full-rate machine work; coalesce SwiftUI publishes to ~15 Hz unless the
-        // attempt phase or guidance actually changed (those must show immediately).
+        // Progress ticks every frame and must not defeat coalescing — that is what left the
+        // main thread in SwiftUI body updates until FrontBoard's 0x8BADF00D watchdog fired.
         let significant = key != lastPublishedKey
-        if !significant, at - lastPublishedAt < 0.066 {
+        if significant {
+            if at - lastPublishedAt < 0.03 { return next }
+        } else if at - lastPublishedAt < 0.12 {
             return next
         }
         lastPublishedKey = key
@@ -822,15 +840,20 @@ public final class ActiveLivenessSession: ObservableObject {
         if Thread.isMainThread {
             state = next
         } else {
-            DispatchQueue.main.async { [weak self] in self?.state = next }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                // Drop stale snapshots if a newer publish already landed.
+                if self.lastPublishedAt > at { return }
+                self.state = next
+            }
         }
         return next
     }
 
+    /// Phase / guidance / gate identity only. Fine progress is rate-limited, not keyed.
     private func publishKey(_ next: ActiveLivenessState) -> String {
         let outcomes = next.outcomes.map { String(describing: $0) }.joined(separator: ",")
-        return "\(next.phase)|\(next.guidance)|\(next.gate)|\(next.currentIndex)|\(next.failure)|"
-            + "\(outcomes)|\(Int(next.progress * 100))|\(Int(next.challengeProgress * 100))"
+        return "\(next.phase)|\(next.guidance)|\(next.gate)|\(next.currentIndex)|\(next.failure)|\(outcomes)"
     }
 
     /// One stage of the attempt, with how long it actually took.
