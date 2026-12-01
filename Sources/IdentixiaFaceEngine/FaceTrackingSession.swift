@@ -134,7 +134,7 @@ public final class FaceTrackingSession {
         threshold: Float = FaceFullSDK.match_THRESHOLD()
     ) -> [TrackCandidate] {
         IdentixiaFaceSdk.engineBlocking {
-            tracker.match(template.bytes, maxCount: Int32(maxCount))
+            tracker.match(template.bytes, maxCount: Int32(maxCount), threshold: threshold)
                 .map { TrackCandidate(trackId: $0.trackId, similarity: $0.score) }
                 .filter { $0.similarity >= threshold }
         }

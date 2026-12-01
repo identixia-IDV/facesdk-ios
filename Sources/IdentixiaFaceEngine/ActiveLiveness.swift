@@ -324,6 +324,7 @@ public struct ActiveLivenessPolicy: Sendable, Equatable {
         pool: [.turnTowards],
         challengeCount: 3,
         randomize: false,
+        returnToCentreBetweenTurns: true,
         policyId: "directed"
     )
 
@@ -473,7 +474,7 @@ public enum ActiveGuidance: Sendable, Equatable {
         case .lowQuality: return "Find better light"
         case .notScorable: return "Hold still a moment"
         case .wrongWay: return "The other way"
-        case .backToCentre: return "Back to the middle"
+        case .backToCentre: return "Face the camera straight on, then follow the next turn"
         case .holdStill: return "Hold it"
         }
     }
@@ -481,7 +482,8 @@ public enum ActiveGuidance: Sendable, Equatable {
     /// True where the user is being asked to fix their framing rather than follow a prompt.
     public var isFraming: Bool {
         switch self {
-        case .tooFar, .tooClose, .offCentre, .lookStraight, .lowQuality: return true
+        case .tooFar, .tooClose, .offCentre, .lookStraight, .lowQuality, .backToCentre:
+            return true
         default: return false
         }
     }

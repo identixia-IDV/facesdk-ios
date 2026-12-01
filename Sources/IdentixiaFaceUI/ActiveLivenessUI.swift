@@ -151,9 +151,12 @@ public struct ActiveLivenessOverlay: View {
                 // idea. A band says both at once, and it is the honest shape: the check
                 // really is an arc, and drawing it narrower than the check would tell
                 // people they missed when they did not.
+                // Hide the next-turn band until the head is back in the middle — otherwise
+                // Directed mode shows the next arrow while still asking for centre.
                 if !state.bearingDegrees.isNaN,
                    !state.bearingToleranceDegrees.isNaN,
-                   state.phase == .challenging {
+                   state.phase == .challenging,
+                   state.guidance != .backToCentre {
                     let radians = Double(state.bearingDegrees) * .pi / 180
                     let unitX = mirrored ? sin(radians) : -sin(radians)
                     // Screen y grows downward, so up is negative.
@@ -422,17 +425,21 @@ public struct ActiveLivenessCallout: View {
             .background(tone, in: RoundedRectangle(cornerRadius: 22))
             .foregroundStyle(.white)
 
-            // The one piece of guidance that is not about the prompt: a nudge, in its own
-            // colour, so "the other way" never looks like part of the instruction.
-            if state.guidance == .wrongWay {
+            // Nudges that are not the prompt itself — wrong way, or return to centre
+            // between directed turns — get their own colour so they cannot be missed.
+            if state.guidance == .wrongWay || state.guidance == .backToCentre {
                 Spacer().frame(height: 10)
-                Text(ActiveGuidance.wrongWay.message)
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background(Brand.amber, in: Capsule())
-                    .foregroundStyle(.white)
-                    .transition(.opacity)
+                Text(
+                    state.guidance == .backToCentre
+                        ? "Face the camera straight on"
+                        : ActiveGuidance.wrongWay.message
+                )
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Brand.amber, in: Capsule())
+                .foregroundStyle(.white)
+                .transition(.opacity)
             }
         }
         .animation(.easeInOut(duration: 0.22), value: state.headline)
@@ -445,14 +452,20 @@ public struct ActiveLivenessCallout: View {
         switch state.phase {
         case .aligning: return "Getting ready"
         case .scoring: return "Checking you are real"
-        case .challenging: return "Step \(state.currentIndex + 1) of \(state.plan.count)"
+        case .challenging:
+            if state.guidance == .backToCentre {
+                return "Return to centre"
+            }
+            return "Step \(state.currentIndex + 1) of \(state.plan.count)"
         default: return ""
         }
     }
 
-    /// True while the current step is a turn towards a bearing, and nothing else.
+    /// True while a directed bearing is being asked — not while waiting to face forward again.
     private var isDirectedTurn: Bool {
-        state.phase == .challenging && !state.bearingDegrees.isNaN
+        state.phase == .challenging
+            && !state.bearingDegrees.isNaN
+            && state.guidance != .backToCentre
     }
 
     /// How far to turn the arrow glyph, in screen degrees.
@@ -467,6 +480,7 @@ public struct ActiveLivenessCallout: View {
     }
 
     private var symbol: String {
+        if state.guidance == .backToCentre { return "face.smiling" }
         switch state.phase {
         case .passed: return "checkmark"
         case .failed: return "xmark"
@@ -589,7 +603,10 @@ public extension ActiveLivenessState {
         case .idle: return "Ready when you are"
         case .aligning: return "Centre your face"
         case .scoring: return "Hold still"
-        case .challenging: return current?.instruction ?? "Follow the prompt"
+        case .challenging:
+            // Between directed turns the next bearing is not armed yet — lead with centre.
+            if guidance == .backToCentre { return "Face the camera straight on" }
+            return current?.instruction ?? "Follow the prompt"
         case .passed: return "Live"
         case .failed: return "Not completed"
         }
@@ -599,6 +616,7 @@ public extension ActiveLivenessState {
     var subtitle: String {
         if phase == .idle { return "A few short prompts, about fifteen seconds" }
         if isFinished { return "" }
+        if guidance == .backToCentre { return "Then follow the next turn" }
         if guidance != .none { return guidance.message }
         switch phase {
         case .aligning: return "Look straight at the camera"

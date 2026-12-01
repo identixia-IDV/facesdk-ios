@@ -8,7 +8,7 @@
 /// separately from ``sdkVersion`` for that reason: a customer has to be able to tell a
 /// release that changed the API from one that changed what the templates mean.
 public enum FaceSdkBuild {
-    public static let sdkVersion = "1.2.2"
+    public static let sdkVersion = "1.2.3"
     public static let modelId = "identixia-face-frc"
     public static let templateFormatVersion = 1
 }
