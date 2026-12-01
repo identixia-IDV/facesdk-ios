@@ -81,9 +81,11 @@ public final class ActiveLivenessController: ObservableObject {
     }
 
     public func end() {
+        // Cancel first so an in-flight submit exits without another full detect, then
+        // drop the handler so stop() is not queued behind more analysis.
+        session.cancel()
         camera.setHandler(nil)
         camera.stop()
-        session.cancel()
     }
 
     public func restart() {

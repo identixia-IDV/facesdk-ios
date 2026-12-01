@@ -102,6 +102,9 @@ public final class FaceCameraController: NSObject {
     private var handler: FaceFrameHandler?
     private var pendingCapture: ((UIImage?) -> Void)?
     private let handlerLock = NSLock()
+    /// Drop late frames while a previous analysis is still running so `stop()` is not
+    /// stuck behind a multi-second liveness detect (iOS terminate-watchdog ~5–9s).
+    private var analyzing = false
 
     public var lens: CameraLens { options.lens }
 
@@ -244,8 +247,20 @@ extension FaceCameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
         }
 
         guard let handler else { return }
-        guard let image = try? FaceImage(sampleBuffer: sampleBuffer) else { return }
-        defer { image.close() }
+        handlerLock.lock()
+        let busy = analyzing
+        if !busy { analyzing = true }
+        handlerLock.unlock()
+        guard !busy else { return }
+
+        guard let image = try? FaceImage(sampleBuffer: sampleBuffer) else {
+            handlerLock.lock(); analyzing = false; handlerLock.unlock()
+            return
+        }
+        defer {
+            image.close()
+            handlerLock.lock(); analyzing = false; handlerLock.unlock()
+        }
 
         handler(
             AnalyzedFrame(

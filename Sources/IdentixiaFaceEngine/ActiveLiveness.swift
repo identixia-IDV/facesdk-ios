@@ -389,7 +389,7 @@ public struct ActiveLivenessPolicy: Sendable, Equatable {
     internal var scoresDuringChallenges: Bool { passiveFloor > 0 }
 }
 
-public enum ActivePhase: Sendable {
+public enum ActivePhase: Sendable, Equatable {
     /// Nothing started.
     case idle
     /// Waiting for one face, framed well enough to be scored.
@@ -402,14 +402,14 @@ public enum ActivePhase: Sendable {
     case failed
 }
 
-public enum ChallengeState: Sendable {
+public enum ChallengeState: Sendable, Equatable {
     case pending
     case active
     case passed
     case failed
 }
 
-public enum ActiveLivenessFailure: Sendable {
+public enum ActiveLivenessFailure: Sendable, Equatable {
     case none
     /// The passive gate did not clear. The strongest signal here.
     case spoof
@@ -440,7 +440,7 @@ public enum ActiveLivenessFailure: Sendable {
 ///
 /// The order these are checked in is the order a user would fix them in: get into the frame,
 /// get the distance right, face the camera, then the light.
-public enum ActiveGuidance: Sendable {
+public enum ActiveGuidance: Sendable, Equatable {
     case none
     case noFace
     case multipleFaces
@@ -488,7 +488,7 @@ public enum ActiveGuidance: Sendable {
 }
 
 /// A snapshot of the attempt, published once per analysed frame.
-public struct ActiveLivenessState: Sendable {
+public struct ActiveLivenessState: Sendable, Equatable {
     public var phase: ActivePhase = .idle
     /// The challenges for this attempt, in order. Revealed one at a time on screen.
     public var plan: [ActiveStep] = []
