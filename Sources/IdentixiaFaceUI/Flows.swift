@@ -54,7 +54,7 @@ public final class ActiveLivenessController: ObservableObject {
 
     public let camera: FaceCameraController
     private var session: ActiveLivenessSession
-    private let policy: ActiveLivenessPolicy
+    private var policy: ActiveLivenessPolicy
     private var bag = Set<AnyCancellable>()
 
     public init(policy: ActiveLivenessPolicy = .default, lens: CameraLens = .front) {
@@ -88,6 +88,24 @@ public final class ActiveLivenessController: ObservableObject {
         camera.stop()
     }
 
+    /// Switches policy without tearing down the camera.
+    ///
+    /// Recreating ``FaceCameraController`` while ``CameraPreview`` is still attached races
+    /// `AVCaptureVideoPreviewLayer` against FigCapture and aborts (seen when the sample
+    /// changes Quick / Default / Strict). Android keeps one camera and only rebuilds the
+    /// session — do the same here.
+    public func applyPolicy(_ policy: ActiveLivenessPolicy) {
+        camera.setHandler(nil)
+        session.cancel()
+        self.policy = policy
+        session = ActiveLivenessSession(policy: policy)
+        observe()
+        let session = session
+        camera.setHandler { frame in session.submit(frame.image) }
+        camera.start()
+        session.start()
+    }
+
     public func restart() {
         session.start()
     }
@@ -96,13 +114,15 @@ public final class ActiveLivenessController: ObservableObject {
         session.cancel()
     }
 
-    public func flipLens() {
-        lens = lens.flipped
+    public func setLens(_ lens: CameraLens) {
+        guard lens != self.lens else { return }
+        self.lens = lens
         camera.setLens(lens)
-        // The lens change restarts the capture, so the attempt restarts too: half a sequence
-        // from one camera and half from another is not one continuous observation of one
-        // person.
         session.start()
+    }
+
+    public func flipLens() {
+        setLens(lens.flipped)
     }
 
     public func result() -> ActiveLivenessResult { session.result() }
