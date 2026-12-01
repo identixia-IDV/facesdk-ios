@@ -328,8 +328,8 @@ public final class ActiveLivenessSession: ObservableObject {
         gate = .active
         gateStartedAt = at
         framesOnGate = 0
-        // This frame already carries a liveness score, so it counts towards the gate.
-        return onScoring(face, image: image, at: at)
+        // Align runs without liveness (watchdog). The next submit uses gateOptions.
+        return publish()
     }
 
     /// The anti-spoofing gate: average a few well-framed frames, then decide once.
