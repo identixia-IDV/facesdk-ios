@@ -35,22 +35,22 @@ let package = Package(
         .binaryTarget(
             name: "facefullsdk",
             url: "https://github.com/identixia-IDV/facesdk-ios/releases/download/v1.2.3/facefullsdk-1.2.3.xcframework.zip",
-            checksum: "cea0887cd538def27050187308a25fc7b699bf282aed55cf24c784dd5952a40b"
+            checksum: "79a7974f8ff9e5911c2d58e2441f363294b8dc7013be253cb2192fe2eaf055e1"
         ),
         .binaryTarget(
             name: "IxCoreFaceSDK",
             url: "https://github.com/identixia-IDV/facesdk-ios/releases/download/v1.2.3/IxCoreFaceSDK-1.2.3.xcframework.zip",
-            checksum: "c379b995994b576ac6e8e908c4ca0b7000aa904b6efcf79ec911f6dc05f0b332"
+            checksum: "8ad26b2405b38794343dee16e5135cf11463f49b508ef7864fd45f5500f56481"
         ),
         .binaryTarget(
             name: "IxPadPlugin",
             url: "https://github.com/identixia-IDV/facesdk-ios/releases/download/v1.2.3/IxPadPlugin-1.2.3.xcframework.zip",
-            checksum: "74f6a6f2966b32a99b5317e15aacd1119a3ff3e9a785022c9744e29888d6cbd2"
+            checksum: "a24fdc848da4c04ffd1e111f46849ac388a59f325fdd988f3387f72a7476ed82"
         ),
         .binaryTarget(
             name: "FaceDetect",
             url: "https://github.com/identixia-IDV/facesdk-ios/releases/download/v1.2.3/FaceDetect-1.2.3.xcframework.zip",
-            checksum: "1a563dfe65d79cd7bcb0249ef0bfede61f87e559321b216142e449cabfcc1f9a"
+            checksum: "82f65c6f9ac3d42c48c8e37932c0c0b38968a261962f66300799da31ae1741fa"
         ),
 
         .target(

@@ -87,11 +87,18 @@ public final class CameraPreviewView: UIView {
         layer as! AVCaptureVideoPreviewLayer
     }
 
-    public init(session: AVCaptureSession) {
+    /// Front camera previews are mirrored so the overlay's `mirrored` flip matches what the
+    /// user sees. Back camera stays unmirrored so detect boxes land on the face.
+    public var mirrored: Bool = true {
+        didSet { applyConnection() }
+    }
+
+    public init(session: AVCaptureSession, mirrored: Bool = true) {
+        self.mirrored = mirrored
         super.init(frame: .zero)
         previewLayer.session = session
         previewLayer.videoGravity = .resizeAspectFill
-        applyPortraitOrientation()
+        applyConnection()
     }
 
     @available(*, unavailable)
@@ -101,13 +108,17 @@ public final class CameraPreviewView: UIView {
 
     public override func layoutSubviews() {
         super.layoutSubviews()
-        applyPortraitOrientation()
+        applyConnection()
     }
 
-    private func applyPortraitOrientation() {
-        guard let connection = previewLayer.connection, connection.isVideoOrientationSupported else {
-            return
+    private func applyConnection() {
+        guard let connection = previewLayer.connection else { return }
+        if connection.isVideoOrientationSupported {
+            connection.videoOrientation = .portrait
         }
-        connection.videoOrientation = .portrait
+        if connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = mirrored
+        }
     }
 }

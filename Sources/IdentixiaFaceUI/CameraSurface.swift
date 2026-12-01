@@ -91,7 +91,7 @@ public struct CameraSurface<Overlay: View>: View {
                     .resizable()
                     .scaledToFill()
             } else {
-                CameraPreview(session: controller.session)
+                CameraPreview(session: controller.session, mirrored: mirrored)
                 if !boxes.isEmpty {
                     PreviewOverlay(boxes: boxes, frameSize: frameSize, mirrored: mirrored)
                 }
@@ -110,18 +110,20 @@ public struct CameraSurface<Overlay: View>: View {
 /// The `AVCaptureVideoPreviewLayer`, as a SwiftUI view.
 public struct CameraPreview: UIViewRepresentable {
     private let session: AVCaptureSession
+    private let mirrored: Bool
 
-    public init(session: AVCaptureSession) { self.session = session }
+    public init(session: AVCaptureSession, mirrored: Bool = true) {
+        self.session = session
+        self.mirrored = mirrored
+    }
 
     public func makeUIView(context: Context) -> CameraPreviewView {
-        CameraPreviewView(session: session)
+        CameraPreviewView(session: session, mirrored: mirrored)
     }
 
     public func updateUIView(_ uiView: CameraPreviewView, context: Context) {
         if uiView.previewLayer.session !== session { uiView.previewLayer.session = session }
-        if let connection = uiView.previewLayer.connection, connection.isVideoOrientationSupported {
-            connection.videoOrientation = .portrait
-        }
+        if uiView.mirrored != mirrored { uiView.mirrored = mirrored }
     }
 }
 

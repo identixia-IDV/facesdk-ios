@@ -142,7 +142,24 @@ public final class FaceCameraController: NSObject {
     public func setLens(_ lens: CameraLens) {
         guard lens != options.lens else { return }
         options.lens = lens
-        reconfigureInput()
+        // Rebind on the capture queue even if start() has not finished configuring yet —
+        // otherwise a fast tap before the first configure leaves the old lens attached.
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            if !self.configured {
+                self.configureIfNeeded()
+                if !self.session.isRunning { self.session.startRunning() }
+                return
+            }
+            let wasRunning = self.session.isRunning
+            if wasRunning { self.session.stopRunning() }
+            self.session.beginConfiguration()
+            self.session.inputs.forEach(self.session.removeInput)
+            self.attachInput()
+            self.configureVideoConnection()
+            self.session.commitConfiguration()
+            if wasRunning { self.session.startRunning() }
+        }
     }
 
     public func start() {
@@ -210,16 +227,6 @@ public final class FaceCameraController: NSObject {
         }
     }
 
-    private func reconfigureInput() {
-        captureQueue.async { [weak self] in
-            guard let self, self.configured else { return }
-            self.session.beginConfiguration()
-            self.session.inputs.forEach(self.session.removeInput)
-            self.attachInput()
-            self.configureVideoConnection()
-            self.session.commitConfiguration()
-        }
-    }
 }
 
 extension FaceCameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
