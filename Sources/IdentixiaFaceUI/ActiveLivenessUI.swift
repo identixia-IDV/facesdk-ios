@@ -82,10 +82,11 @@ public struct ActiveLivenessOverlay: View {
                     .position(x: ring.midX, y: ring.midY)
 
                 if progress > 0.002 {
-                    // A dimmer, fatter copy under the arc does the work a blur would
-                    // without one: a thin stroke at full opacity looks drawn, the pair
-                    // looks lit.
-                    filled(progress)
+                    let sweep = 360 * progress
+                    // Angular sweep — same measure as the bead, ticks, and Android drawArc.
+                    // Ellipse.trim is arc-length; on a tall face oval that drifts from the
+                    // head and stage marks, which is what made the ring look wrong.
+                    EllipticalAngleArc(startDegrees: -90, sweepDegrees: sweep)
                         .stroke(
                             accent.opacity(0.28),
                             style: StrokeStyle(lineWidth: Self.ringWidth * 2.6, lineCap: .round)
@@ -93,9 +94,7 @@ public struct ActiveLivenessOverlay: View {
                         .frame(width: ring.width + 6, height: ring.height + 6)
                         .position(x: ring.midX, y: ring.midY)
 
-                    // The arc itself, brightest at its leading edge, so the eye is pulled
-                    // to where the progress is rather than to where it started.
-                    filled(progress)
+                    EllipticalAngleArc(startDegrees: -90, sweepDegrees: sweep)
                         .stroke(
                             AngularGradient(
                                 gradient: Gradient(stops: [
@@ -117,7 +116,7 @@ public struct ActiveLivenessOverlay: View {
 
                     // The head of the arc, as a bead. It is the one point on the ring that
                     // answers how far along the attempt is without counting anything.
-                    let head = point(on: ring, at: -90 + 360 * progress)
+                    let head = point(on: ring, at: -90 + sweep)
                     Circle()
                         .fill(.white.opacity(0.92))
                         .frame(width: Self.ringWidth * 1.7, height: Self.ringWidth * 1.7)
@@ -135,7 +134,7 @@ public struct ActiveLivenessOverlay: View {
                             .fill(.white.opacity(chasing ? 0 : 0.5))
                             .frame(width: Self.ringWidth, height: Self.ringWidth)
                             .position(
-                                point(on: ring, at: -90 + 360 * progress * (chasing ? 1 : 0))
+                                point(on: ring, at: -90 + sweep * (chasing ? 1 : 0))
                             )
                             .animation(
                                 .linear(duration: 2.4).repeatForever(autoreverses: false),
@@ -171,7 +170,7 @@ public struct ActiveLivenessOverlay: View {
                     // A wide, dim pass under the band. The same trick as the progress
                     // arc: a single stroke looks drawn, a stroke over a soft copy of
                     // itself looks lit.
-                    arc(from: centre - half, sweep: half * 2)
+                    EllipticalAngleArc(startDegrees: centre - half, sweepDegrees: half * 2)
                         .stroke(
                             Brand.beacon.opacity(haloing ? 0.22 : 0.32),
                             style: StrokeStyle(
@@ -182,7 +181,7 @@ public struct ActiveLivenessOverlay: View {
                         .frame(width: band.width + 10, height: band.height + 10)
                         .position(x: band.midX, y: band.midY)
 
-                    arc(from: centre - half, sweep: half * 2)
+                    EllipticalAngleArc(startDegrees: centre - half, sweepDegrees: half * 2)
                         .stroke(
                             Brand.beacon,
                             style: StrokeStyle(lineWidth: Self.targetWidth, lineCap: .round)
@@ -251,29 +250,8 @@ public struct ActiveLivenessOverlay: View {
         .allowsHitTesting(false)
     }
 
-    /// The filled part of the ring, starting at twelve o'clock.
-    ///
-    /// `trim` runs along the path rather than around an angle, so the shape is rotated into
-    /// place rather than offset. On a non-circular ellipse the two disagree, and the
-    /// disagreement shows as a ring that starts a few degrees off top centre.
-    private func filled(_ progress: Double) -> some Shape {
-        Ellipse().trim(from: 0, to: progress).rotation(.degrees(-90))
-    }
-
-    /// An elliptical arc from `from` degrees, sweeping `sweep` degrees clockwise.
-    ///
-    /// `trim` runs along the path rather than around an angle, so the fractions are of the
-    /// whole ellipse and the shape is rotated into place. On a non-circular ellipse the
-    /// two measures disagree slightly; they are consistent with ``point(on:at:)``, which
-    /// is what matters for the ticks landing on the ends of the band.
-    private func arc(from start: Double, sweep: Double) -> some Shape {
-        let begin = start / 360
-        return Ellipse()
-            .trim(from: 0, to: max(sweep, 0) / 360)
-            .rotation(.degrees(begin * 360))
-    }
-
-    /// A point on the ring's ellipse at `degrees`, measured the way the arc is.
+    /// A point on the ring's ellipse at `degrees`, measured the way Android `drawArc` does
+    /// (three o'clock origin; on screen, increasing angle reads clockwise).
     private func point(on rect: CGRect, at degrees: Double) -> CGPoint {
         let radians = degrees * .pi / 180
         return CGPoint(
@@ -291,6 +269,48 @@ public struct ActiveLivenessOverlay: View {
                 ? Brand.amber
                 : theme.primary
         }
+    }
+}
+
+/// Elliptical arc by **angle**, matching ``point(on:at:)`` and Android `drawArc`.
+///
+/// `Ellipse.trim` follows arc length. On the tall face oval that puts the stroke end away
+/// from the bead and stage ticks, so the progress ring looks wrong even when the value is
+/// right.
+private struct EllipticalAngleArc: Shape {
+    var startDegrees: Double
+    var sweepDegrees: Double
+
+    var animatableData: AnimatablePair<Double, Double> {
+        get { AnimatablePair(startDegrees, sweepDegrees) }
+        set {
+            startDegrees = newValue.first
+            sweepDegrees = newValue.second
+        }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let sweep = sweepDegrees
+        guard abs(sweep) > 0.05 else { return path }
+        let steps = max(Int(abs(sweep).rounded(.up)), 12)
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let rx = rect.width / 2
+        let ry = rect.height / 2
+        for i in 0...steps {
+            let t = Double(i) / Double(steps)
+            let radians = (startDegrees + sweep * t) * .pi / 180
+            let point = CGPoint(
+                x: center.x + rx * cos(radians),
+                y: center.y + ry * sin(radians)
+            )
+            if i == 0 {
+                path.move(to: point)
+            } else {
+                path.addLine(to: point)
+            }
+        }
+        return path
     }
 }
 
