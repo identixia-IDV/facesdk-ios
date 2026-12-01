@@ -20,6 +20,12 @@ public struct GalleryCandidate: Sendable {
     public let subjectId: String
     public let tag: String
     public let similarity: Float
+
+    public init(subjectId: String, tag: String, similarity: Float) {
+        self.subjectId = subjectId
+        self.tag = tag
+        self.similarity = similarity
+    }
 }
 
 public struct IdentificationResult: Sendable {
@@ -32,6 +38,20 @@ public struct IdentificationResult: Sendable {
 
     public var best: GalleryCandidate? { candidates.first }
     public var identified: Bool { !candidates.isEmpty }
+
+    public init(
+        candidates: [GalleryCandidate],
+        appliedThreshold: Float,
+        policyId: String,
+        gallerySize: Int,
+        report: CallReport
+    ) {
+        self.candidates = candidates
+        self.appliedThreshold = appliedThreshold
+        self.policyId = policyId
+        self.gallerySize = gallerySize
+        self.report = report
+    }
 }
 
 /// An in-memory index for one-to-many search.
@@ -92,6 +112,91 @@ public final class FaceGallery: @unchecked Sendable {
         subjects.removeAll()
     }
 
+    /// Detects the largest face in `probeImage`, extracts a template, then ``identify(_:policy:maxCandidates:)``.
+    ///
+    /// Convenience for capture screens that have a frame but not a stored probe template yet.
+    /// Optional gates default **off** so existing call sites keep the same decisions.
+    public func identify(
+        probeImage: FaceImage,
+        policy: VerificationPolicy = .default,
+        maxCandidates: Int = FaceGallery.defaultMaxCandidates,
+        profile: QualityProfile = .verification,
+        requireAcceptableQuality: Bool = false,
+        rejectMultipleFaces: Bool = false
+    ) async throws -> IdentificationResult {
+        let everyone = snapshot()
+        return try await IdentixiaFaceSdk.engineAsyncThrowing {
+            let recorder = CallRecorder("identifyImage")
+            try IdentixiaFaceSdk.requireRecognition()
+
+            let faces = try recorder.step(
+                "detect",
+                ok: { !$0.isEmpty },
+                detail: { $0.count == 1 ? "1 face" : "\($0.count) faces" }
+            ) {
+                try FaceDetector.detectBlocking(
+                    probeImage,
+                    options: DetectOptions(wantQuality: true, wantPose: true)
+                )
+            }
+
+            guard let face = faces.first else {
+                return IdentificationResult(
+                    candidates: [],
+                    appliedThreshold: policy.matchThreshold,
+                    policyId: policy.policyId,
+                    gallerySize: everyone.count,
+                    report: recorder.failed("No face in the probe image")
+                )
+            }
+
+            if rejectMultipleFaces, faces.count > 1 {
+                return IdentificationResult(
+                    candidates: [],
+                    appliedThreshold: policy.matchThreshold,
+                    policyId: policy.policyId,
+                    gallerySize: everyone.count,
+                    report: recorder.failed("More than one face in the probe image")
+                )
+            }
+
+            let quality = FaceQualityEvaluator.evaluate(face, profile: profile, faceCount: faces.count)
+            recorder.note(
+                "quality",
+                quality.acceptable ? "acceptable" : quality.issues.map(\.rawValue).joined(separator: ", "),
+                ok: quality.acceptable
+            )
+
+            if requireAcceptableQuality, !quality.acceptable {
+                return IdentificationResult(
+                    candidates: [],
+                    appliedThreshold: policy.matchThreshold,
+                    policyId: policy.policyId,
+                    gallerySize: everyone.count,
+                    report: recorder.failed("Probe face did not meet quality profile \(profile.profileId)")
+                )
+            }
+
+            guard let probe = try? FaceRecognizer.extractBlocking(probeImage, face: face) else {
+                return IdentificationResult(
+                    candidates: [],
+                    appliedThreshold: policy.matchThreshold,
+                    policyId: policy.policyId,
+                    gallerySize: everyone.count,
+                    report: recorder.failed("Could not extract a template from the probe")
+                )
+            }
+
+            return try Self.identifyBlocking(
+                probe: probe,
+                everyone: everyone,
+                policy: policy,
+                maxCandidates: maxCandidates,
+                recorder: recorder
+            )
+        }
+    }
+
     /// Searches every subject and returns those at or above the policy threshold.
     ///
     /// `maxCandidates` caps the returned list, not the comparison — every template is
@@ -103,43 +208,58 @@ public final class FaceGallery: @unchecked Sendable {
     ) async throws -> IdentificationResult {
         let everyone = snapshot()
         return try await IdentixiaFaceSdk.engineAsyncThrowing {
-            let recorder = CallRecorder("identify")
-            try IdentixiaFaceSdk.requireRecognition()
-
-            let ranked = try recorder.step(
-                "compareTemplates",
-                detail: { "\(everyone.count) enrolled · \($0.count) at or above threshold" }
-            ) {
-                try everyone.compactMap { subject -> GalleryCandidate? in
-                    // A subject enrolled from several samples keeps its best score.
-                    let scores = try subject.templates
-                        .filter(FaceRecognizer.checkCompatibility)
-                        .map { try FaceRecognizer.compareBlocking(probe, $0) }
-                    guard let best = scores.max() else { return nil }
-                    return GalleryCandidate(subjectId: subject.subjectId, tag: subject.tag, similarity: best)
-                }
-                .filter { $0.similarity >= policy.matchThreshold }
-                .sorted { $0.similarity > $1.similarity }
-            }
-
-            let headline: String
-            if everyone.isEmpty {
-                headline = "The gallery is empty — nothing to search"
-            } else if let first = ranked.first {
-                let who = first.tag.isEmpty ? first.subjectId : first.tag
-                headline = "\(who) at \(first.similarity.formatScore())"
-            } else {
-                headline = "No subject reached \(policy.matchThreshold.formatScore())"
-            }
-
-            return IdentificationResult(
-                candidates: Array(ranked.prefix(maxCandidates)),
-                appliedThreshold: policy.matchThreshold,
-                policyId: policy.policyId,
-                gallerySize: everyone.count,
-                report: recorder.done(headline)
+            try Self.identifyBlocking(
+                probe: probe,
+                everyone: everyone,
+                policy: policy,
+                maxCandidates: maxCandidates,
+                recorder: CallRecorder("identify")
             )
         }
+    }
+
+    private static func identifyBlocking(
+        probe: FaceTemplate,
+        everyone: [GallerySubject],
+        policy: VerificationPolicy,
+        maxCandidates: Int,
+        recorder: CallRecorder
+    ) throws -> IdentificationResult {
+        try IdentixiaFaceSdk.requireRecognition()
+
+        let ranked = try recorder.step(
+            "compareTemplates",
+            detail: { "\(everyone.count) enrolled · \($0.count) at or above threshold" }
+        ) {
+            try everyone.compactMap { subject -> GalleryCandidate? in
+                // A subject enrolled from several samples keeps its best score.
+                let scores = try subject.templates
+                    .filter(FaceRecognizer.checkCompatibility)
+                    .map { try FaceRecognizer.compareBlocking(probe, $0) }
+                guard let best = scores.max() else { return nil }
+                return GalleryCandidate(subjectId: subject.subjectId, tag: subject.tag, similarity: best)
+            }
+            .filter { $0.similarity >= policy.matchThreshold }
+            .sorted { $0.similarity > $1.similarity }
+        }
+
+        let headline: String
+        if everyone.isEmpty {
+            headline = "The gallery is empty — nothing to search"
+        } else if let first = ranked.first {
+            let who = first.tag.isEmpty ? first.subjectId : first.tag
+            headline = "\(who) at \(first.similarity.formatScore())"
+        } else {
+            headline = "No subject reached \(policy.matchThreshold.formatScore())"
+        }
+
+        return IdentificationResult(
+            candidates: Array(ranked.prefix(maxCandidates)),
+            appliedThreshold: policy.matchThreshold,
+            policyId: policy.policyId,
+            gallerySize: everyone.count,
+            report: recorder.done(headline)
+        )
     }
 
     /// Every subject's score, including those below the threshold.

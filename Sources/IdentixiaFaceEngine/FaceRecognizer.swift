@@ -50,78 +50,18 @@ public enum FaceRecognizer {
         }
     }
 
-    internal static func compareBlocking(_ probe: FaceTemplate, _ reference: FaceTemplate) throws -> Float {
-        try IdentixiaFaceSdk.requireRecognition()
-        guard checkCompatibility(probe), checkCompatibility(reference) else {
-            throw FaceSdkError(
-                .incompatibleTemplate,
-                "These templates were made by a different model and cannot be compared"
-            )
-        }
-        return FaceFullSDK.compareTemplates(probe.bytes, with: reference.bytes)
-    }
-
-    /// The whole check, from an image to a decision.
+    /// Same as ``compare(_:_:)``, with a policy decision and ``CallReport`` for audit logs.
     ///
-    /// Returns ``MatchDecision/inconclusive`` rather than guessing when there is no face or no
-    /// comparable template — a verification that cannot be made is not a rejection, and
-    /// collapsing the two is how a door ends up logging failed attempts that never happened.
-    public static func verify(
-        _ probeImage: FaceImage,
-        against reference: FaceTemplate,
-        policy: VerificationPolicy = .default,
-        profile: QualityProfile = .verification
-    ) async throws -> VerificationResult {
+    /// Existing ``compare(_:_:)`` behaviour is unchanged; use this when a UI or log must show
+    /// the threshold that produced the decision.
+    public static func compareWithReport(
+        probe: FaceTemplate,
+        reference: FaceTemplate,
+        policy: VerificationPolicy = .default
+    ) async throws -> ComparisonResult {
         try await IdentixiaFaceSdk.engineAsyncThrowing {
-            let recorder = CallRecorder("verify")
+            let recorder = CallRecorder("compareTemplates")
             try IdentixiaFaceSdk.requireRecognition()
-
-            let faces = try recorder.step(
-                "detect",
-                ok: { !$0.isEmpty },
-                detail: { faceCount($0.count) }
-            ) {
-                try FaceDetector.detectBlocking(
-                    probeImage,
-                    options: DetectOptions(wantQuality: true, wantPose: true)
-                )
-            }
-
-            guard let face = faces.first else {
-                return VerificationResult(
-                    decision: .inconclusive,
-                    similarityScore: -1,
-                    appliedThreshold: policy.matchThreshold,
-                    policyId: policy.policyId,
-                    qualityIssues: [.noFace],
-                    report: recorder.failed("No face in the probe image")
-                )
-            }
-
-            let quality = FaceQualityEvaluator.evaluate(face, profile: profile, faceCount: faces.count)
-            recorder.note(
-                "quality",
-                quality.acceptable ? "acceptable" : quality.issues.map(\.rawValue).joined(separator: ", "),
-                ok: quality.acceptable
-            )
-
-            let probe = recorder.step(
-                "extractTemplate",
-                ok: { $0 != nil },
-                detail: { $0.map { "\($0.size) bytes" } ?? "no template" }
-            ) { try? extractBlocking(probeImage, face: face) }
-
-            guard let probe else {
-                return VerificationResult(
-                    decision: .inconclusive,
-                    similarityScore: -1,
-                    appliedThreshold: policy.matchThreshold,
-                    policyId: policy.policyId,
-                    qualityIssues: quality.issues,
-                    report: recorder.failed("Could not extract a template from the probe")
-                )
-            }
-
             let score = try recorder.step(
                 "compareTemplates",
                 ok: { $0 >= 0 },
@@ -143,15 +83,319 @@ public enum FaceRecognizer {
                 headline = "Could not compare"
             }
 
-            return VerificationResult(
+            return ComparisonResult(
                 decision: decision,
                 similarityScore: score,
                 appliedThreshold: policy.matchThreshold,
                 policyId: policy.policyId,
-                qualityIssues: quality.issues,
-                report: recorder.done(headline)
+                report: decision == .inconclusive ? recorder.failed(headline) : recorder.done(headline)
             )
         }
+    }
+
+    internal static func compareBlocking(_ probe: FaceTemplate, _ reference: FaceTemplate) throws -> Float {
+        try IdentixiaFaceSdk.requireRecognition()
+        guard checkCompatibility(probe), checkCompatibility(reference) else {
+            throw FaceSdkError(
+                .incompatibleTemplate,
+                "These templates were made by a different model and cannot be compared"
+            )
+        }
+        return FaceFullSDK.compareTemplates(probe.bytes, with: reference.bytes)
+    }
+
+    /// The whole check, from an image to a decision against a stored template.
+    ///
+    /// Returns ``MatchDecision/inconclusive`` rather than guessing when there is no face or no
+    /// comparable template — a verification that cannot be made is not a rejection, and
+    /// collapsing the two is how a door ends up logging failed attempts that never happened.
+    ///
+    /// Optional gates default **off** so existing integrations keep the same decisions:
+    /// - `requireAcceptableQuality` — inconclusive when ``QualityProfile`` rejects the probe
+    /// - `rejectMultipleFaces` — inconclusive when more than one face is in the probe
+    public static func verify(
+        _ probeImage: FaceImage,
+        against reference: FaceTemplate,
+        policy: VerificationPolicy = .default,
+        profile: QualityProfile = .verification,
+        requireAcceptableQuality: Bool = false,
+        rejectMultipleFaces: Bool = false
+    ) async throws -> VerificationResult {
+        try await IdentixiaFaceSdk.engineAsyncThrowing {
+            try verifyAgainstTemplateBlocking(
+                probeImage: probeImage,
+                reference: reference,
+                policy: policy,
+                profile: profile,
+                requireAcceptableQuality: requireAcceptableQuality,
+                rejectMultipleFaces: rejectMultipleFaces,
+                functionName: "verify"
+            )
+        }
+    }
+
+    /// Selfie vs ID-style check: two images, one decision.
+    ///
+    /// Extracts a template from `referenceImage` (largest face) then runs the same path as
+    /// ``verify(_:against:policy:profile:requireAcceptableQuality:rejectMultipleFaces:)``
+    /// against `probeImage`. Optional gates default off for the same reason as above.
+    public static func verify(
+        probeImage: FaceImage,
+        against referenceImage: FaceImage,
+        policy: VerificationPolicy = .default,
+        profile: QualityProfile = .verification,
+        requireAcceptableQuality: Bool = false,
+        rejectMultipleFaces: Bool = false
+    ) async throws -> VerificationResult {
+        try await IdentixiaFaceSdk.engineAsyncThrowing {
+            let recorder = CallRecorder("verifyImages")
+            try IdentixiaFaceSdk.requireRecognition()
+
+            let refFaces = try recorder.step(
+                "detectReference",
+                ok: { !$0.isEmpty },
+                detail: { faceCount($0.count) }
+            ) {
+                try FaceDetector.detectBlocking(
+                    referenceImage,
+                    options: DetectOptions(wantQuality: true, wantPose: true)
+                )
+            }
+
+            guard let referenceFace = refFaces.first else {
+                return VerificationResult(
+                    decision: .inconclusive,
+                    similarityScore: -1,
+                    appliedThreshold: policy.matchThreshold,
+                    policyId: policy.policyId,
+                    qualityIssues: [.noFace],
+                    report: recorder.failed("No face in the reference image")
+                )
+            }
+
+            if rejectMultipleFaces, refFaces.count > 1 {
+                return VerificationResult(
+                    decision: .inconclusive,
+                    similarityScore: -1,
+                    appliedThreshold: policy.matchThreshold,
+                    policyId: policy.policyId,
+                    qualityIssues: [.multipleFaces],
+                    report: recorder.failed("More than one face in the reference image"),
+                    face: referenceFace,
+                    referenceFace: referenceFace
+                )
+            }
+
+            guard let reference = try? extractBlocking(referenceImage, face: referenceFace) else {
+                return VerificationResult(
+                    decision: .inconclusive,
+                    similarityScore: -1,
+                    appliedThreshold: policy.matchThreshold,
+                    policyId: policy.policyId,
+                    report: recorder.failed("Could not extract a template from the reference"),
+                    referenceFace: referenceFace
+                )
+            }
+
+            let probeResult = try verifyAgainstTemplateBlocking(
+                probeImage: probeImage,
+                reference: reference,
+                policy: policy,
+                profile: profile,
+                requireAcceptableQuality: requireAcceptableQuality,
+                rejectMultipleFaces: rejectMultipleFaces,
+                functionName: "verifyImages",
+                priorRecorder: recorder
+            )
+            return VerificationResult(
+                decision: probeResult.decision,
+                similarityScore: probeResult.similarityScore,
+                appliedThreshold: probeResult.appliedThreshold,
+                policyId: probeResult.policyId,
+                qualityIssues: probeResult.qualityIssues,
+                report: probeResult.report,
+                probeTemplate: probeResult.probeTemplate,
+                face: probeResult.face,
+                quality: probeResult.quality,
+                referenceFace: referenceFace
+            )
+        }
+    }
+
+    /// Image-to-image similarity for labs and compare screens.
+    ///
+    /// Returns faces and a score; it does **not** apply a match policy. Use ``verify`` with two
+    /// images when you need MATCH / NO_MATCH / INCONCLUSIVE.
+    public static func matchImages(
+        probeImage: FaceImage,
+        referenceImage: FaceImage
+    ) async throws -> ImageMatchResult {
+        try await IdentixiaFaceSdk.engineAsyncThrowing {
+            let recorder = CallRecorder("matchImages")
+            try IdentixiaFaceSdk.requireRecognition()
+
+            let probeFaces = try FaceDetector.detectBlocking(probeImage, options: .boxesOnly)
+            let refFaces = try FaceDetector.detectBlocking(referenceImage, options: .boxesOnly)
+            let probeFace = probeFaces.first
+            let referenceFace = refFaces.first
+            recorder.note("detectProbe", faceCount(probeFaces.count), ok: probeFace != nil)
+            recorder.note("detectReference", faceCount(refFaces.count), ok: referenceFace != nil)
+
+            guard let probeFace, let referenceFace else {
+                return ImageMatchResult(
+                    similarityScore: -1,
+                    probeFace: probeFace,
+                    referenceFace: referenceFace,
+                    report: recorder.failed("Need one face in each image")
+                )
+            }
+
+            let t1 = try? extractBlocking(probeImage, face: probeFace)
+            let t2 = try? extractBlocking(referenceImage, face: referenceFace)
+            guard let t1, let t2 else {
+                return ImageMatchResult(
+                    similarityScore: -1,
+                    probeFace: probeFace,
+                    referenceFace: referenceFace,
+                    report: recorder.failed("Could not extract templates")
+                )
+            }
+
+            let score = try recorder.step(
+                "compareTemplates",
+                ok: { $0 >= 0 },
+                detail: { $0 < 0 ? "comparison failed" : "similarity \($0.formatScore())" }
+            ) { try compareBlocking(t1, t2) }
+
+            return ImageMatchResult(
+                similarityScore: score,
+                probeFace: probeFace,
+                referenceFace: referenceFace,
+                report: score < 0
+                    ? recorder.failed("Could not compare")
+                    : recorder.done("Similarity · \(score.formatScore())")
+            )
+        }
+    }
+
+    private static func verifyAgainstTemplateBlocking(
+        probeImage: FaceImage,
+        reference: FaceTemplate,
+        policy: VerificationPolicy,
+        profile: QualityProfile,
+        requireAcceptableQuality: Bool,
+        rejectMultipleFaces: Bool,
+        functionName: String,
+        priorRecorder: CallRecorder? = nil
+    ) throws -> VerificationResult {
+        let recorder = priorRecorder ?? CallRecorder(functionName)
+        try IdentixiaFaceSdk.requireRecognition()
+
+        let faces = try recorder.step(
+            "detect",
+            ok: { !$0.isEmpty },
+            detail: { faceCount($0.count) }
+        ) {
+            try FaceDetector.detectBlocking(
+                probeImage,
+                options: DetectOptions(wantQuality: true, wantPose: true)
+            )
+        }
+
+        guard let face = faces.first else {
+            return VerificationResult(
+                decision: .inconclusive,
+                similarityScore: -1,
+                appliedThreshold: policy.matchThreshold,
+                policyId: policy.policyId,
+                qualityIssues: [.noFace],
+                report: recorder.failed("No face in the probe image")
+            )
+        }
+
+        if rejectMultipleFaces, faces.count > 1 {
+            return VerificationResult(
+                decision: .inconclusive,
+                similarityScore: -1,
+                appliedThreshold: policy.matchThreshold,
+                policyId: policy.policyId,
+                qualityIssues: [.multipleFaces],
+                report: recorder.failed("More than one face in the probe image"),
+                face: face
+            )
+        }
+
+        let quality = FaceQualityEvaluator.evaluate(face, profile: profile, faceCount: faces.count)
+        recorder.note(
+            "quality",
+            quality.acceptable ? "acceptable" : quality.issues.map(\.rawValue).joined(separator: ", "),
+            ok: quality.acceptable
+        )
+
+        if requireAcceptableQuality, !quality.acceptable {
+            return VerificationResult(
+                decision: .inconclusive,
+                similarityScore: -1,
+                appliedThreshold: policy.matchThreshold,
+                policyId: policy.policyId,
+                qualityIssues: quality.issues,
+                report: recorder.failed("Probe face did not meet quality profile \(profile.profileId)"),
+                face: face,
+                quality: quality
+            )
+        }
+
+        let probe = recorder.step(
+            "extractTemplate",
+            ok: { $0 != nil },
+            detail: { $0.map { "\($0.size) bytes" } ?? "no template" }
+        ) { try? extractBlocking(probeImage, face: face) }
+
+        guard let probe else {
+            return VerificationResult(
+                decision: .inconclusive,
+                similarityScore: -1,
+                appliedThreshold: policy.matchThreshold,
+                policyId: policy.policyId,
+                qualityIssues: quality.issues,
+                report: recorder.failed("Could not extract a template from the probe"),
+                face: face,
+                quality: quality
+            )
+        }
+
+        let score = try recorder.step(
+            "compareTemplates",
+            ok: { $0 >= 0 },
+            detail: { $0 < 0 ? "comparison failed" : "similarity \($0.formatScore())" }
+        ) { try compareBlocking(probe, reference) }
+
+        let decision: MatchDecision
+        if score < 0 { decision = .inconclusive }
+        else if score >= policy.matchThreshold { decision = .match }
+        else { decision = .noMatch }
+
+        let headline: String
+        switch decision {
+        case .match:
+            headline = "Match · \(score.formatScore()) ≥ \(policy.matchThreshold.formatScore())"
+        case .noMatch:
+            headline = "No match · \(score.formatScore()) < \(policy.matchThreshold.formatScore())"
+        case .inconclusive:
+            headline = "Could not compare"
+        }
+
+        return VerificationResult(
+            decision: decision,
+            similarityScore: score,
+            appliedThreshold: policy.matchThreshold,
+            policyId: policy.policyId,
+            qualityIssues: quality.issues,
+            report: recorder.done(headline),
+            probeTemplate: probe,
+            face: face,
+            quality: quality
+        )
     }
 
     /// True when this template was produced by the model currently loaded.

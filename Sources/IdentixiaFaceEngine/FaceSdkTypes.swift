@@ -219,15 +219,22 @@ public struct FaceObservation {
 
 // MARK: - Options
 
-/// The one liveness mode this engine runs.
+/// How hard the passive liveness stack should work.
 ///
-/// There used to be a choice here, and it is gone from both platforms' public API on
-/// purpose: the fast mode's only advantage was latency, it was never the right thing to
-/// make a decision on, and offering it as an option meant every integration had to form a
-/// view on a trade-off it could not measure. The Objective-C bridge still takes a mode
-/// argument, so this is where Swift stops passing it on.
-internal enum LivenessRunMode {
-    static let native: FaceFullSDKLivenessMode = .accuracy
+/// ``accuracy`` is the decision-grade default (matches Android ``LivenessRunMode.DEFAULT`` /
+/// ``ACCURACY``). ``fast`` is available for preview metering when latency matters more than
+/// a verdict — do not use it alone as a KYC decision.
+public enum LivenessRunMode: String, Sendable {
+    case `default`
+    case fast
+    case accuracy
+
+    var native: FaceFullSDKLivenessMode {
+        switch self {
+        case .default, .accuracy: return .accuracy
+        case .fast: return .fast
+        }
+    }
 }
 
 /// What one `detect` pass should compute.
@@ -272,7 +279,7 @@ public struct DetectOptions: Sendable {
     internal var native: FaceFullDetectConfig {
         let config = FaceFullDetectConfig()
         config.wantLiveness = wantLiveness
-        config.livenessMode = LivenessRunMode.native
+        config.livenessMode = LivenessRunMode.accuracy.native
         // The engine's liveness pass produces an ImageQuality anyway, so asking for liveness
         // and not taking the quality is paying for a number and throwing it away.
         config.wantQuality = wantQuality || wantLiveness
@@ -317,13 +324,16 @@ public struct VerificationPolicy: Sendable {
 public struct LivenessPolicy: Sendable {
     public var liveThreshold: Float
     public var policyId: String
+    public var mode: LivenessRunMode
 
     public init(
         liveThreshold: Float = FaceFullSDK.liveness_THRESHOLD(),
-        policyId: String = "default"
+        policyId: String = "default",
+        mode: LivenessRunMode = .default
     ) {
         self.liveThreshold = liveThreshold
         self.policyId = policyId
+        self.mode = mode
     }
 
     public static let `default` = LivenessPolicy()
@@ -377,6 +387,18 @@ public struct FaceQualityResult: Sendable {
     public let issues: [QualityIssue]
     public let qualityScore: Float
     public let profileId: String
+
+    public init(
+        acceptable: Bool,
+        issues: [QualityIssue],
+        qualityScore: Float,
+        profileId: String
+    ) {
+        self.acceptable = acceptable
+        self.issues = issues
+        self.qualityScore = qualityScore
+        self.profileId = profileId
+    }
 }
 
 /// A face template.
@@ -405,8 +427,98 @@ public struct VerificationResult: Sendable {
     public let policyId: String
     public let qualityIssues: [QualityIssue]
     public let report: CallReport
+    public let probeTemplate: FaceTemplate?
+    public let face: FaceObservation?
+    public let quality: FaceQualityResult?
+    public let referenceFace: FaceObservation?
 
     public var matched: Bool { decision == .match }
+
+    public init(
+        decision: MatchDecision,
+        similarityScore: Float,
+        appliedThreshold: Float,
+        policyId: String,
+        qualityIssues: [QualityIssue] = [],
+        report: CallReport,
+        probeTemplate: FaceTemplate? = nil,
+        face: FaceObservation? = nil,
+        quality: FaceQualityResult? = nil,
+        referenceFace: FaceObservation? = nil
+    ) {
+        self.decision = decision
+        self.similarityScore = similarityScore
+        self.appliedThreshold = appliedThreshold
+        self.policyId = policyId
+        self.qualityIssues = qualityIssues
+        self.report = report
+        self.probeTemplate = probeTemplate
+        self.face = face
+        self.quality = quality
+        self.referenceFace = referenceFace
+    }
+}
+
+public struct ComparisonResult: Sendable {
+    public let decision: MatchDecision
+    public let similarityScore: Float
+    public let appliedThreshold: Float
+    public let policyId: String
+    public let report: CallReport
+
+    public var matched: Bool { decision == .match }
+
+    public init(
+        decision: MatchDecision,
+        similarityScore: Float,
+        appliedThreshold: Float,
+        policyId: String,
+        report: CallReport
+    ) {
+        self.decision = decision
+        self.similarityScore = similarityScore
+        self.appliedThreshold = appliedThreshold
+        self.policyId = policyId
+        self.report = report
+    }
+}
+
+public struct ImageMatchResult: Sendable {
+    public let similarityScore: Float
+    public let probeFace: FaceObservation?
+    public let referenceFace: FaceObservation?
+    public let report: CallReport
+
+    public init(
+        similarityScore: Float,
+        probeFace: FaceObservation?,
+        referenceFace: FaceObservation?,
+        report: CallReport
+    ) {
+        self.similarityScore = similarityScore
+        self.probeFace = probeFace
+        self.referenceFace = referenceFace
+        self.report = report
+    }
+}
+
+public struct IdvCheckResult: Sendable {
+    public let liveness: LivenessResult?
+    public let verification: VerificationResult?
+    public let passed: Bool
+    public let report: CallReport
+
+    public init(
+        liveness: LivenessResult?,
+        verification: VerificationResult?,
+        passed: Bool,
+        report: CallReport
+    ) {
+        self.liveness = liveness
+        self.verification = verification
+        self.passed = passed
+        self.report = report
+    }
 }
 
 public struct LivenessResult: Sendable {
@@ -420,6 +532,24 @@ public struct LivenessResult: Sendable {
     public let report: CallReport
 
     public var isLive: Bool { decision == .live }
+
+    public init(
+        decision: LivenessDecision,
+        score: Float,
+        appliedThreshold: Float,
+        policyId: String,
+        qualityScore: Float,
+        failureReasons: [QualityIssue] = [],
+        report: CallReport
+    ) {
+        self.decision = decision
+        self.score = score
+        self.appliedThreshold = appliedThreshold
+        self.policyId = policyId
+        self.qualityScore = qualityScore
+        self.failureReasons = failureReasons
+        self.report = report
+    }
 }
 
 // MARK: - SDK status
@@ -437,9 +567,14 @@ public struct SdkCapabilities: Sendable {
     public let recognition: Bool
     public let passiveLiveness: Bool
     public let tracking: Bool
+    public let activeLiveness: Bool
 
     public static let none = SdkCapabilities(
-        detection: false, recognition: false, passiveLiveness: false, tracking: false
+        detection: false,
+        recognition: false,
+        passiveLiveness: false,
+        tracking: false,
+        activeLiveness: false
     )
 }
 

@@ -27,7 +27,7 @@ public enum PassiveLivenessEvaluator {
                 ok: { $0.ok },
                 detail: { "\($0.score.formatScore()) · quality \($0.quality.formatScore())" }
             ) {
-                FaceFullSDK.checkLivenessFrame(frame, face: face.native, mode: LivenessRunMode.native)
+                FaceFullSDK.checkLivenessFrame(frame, face: face.native, mode: policy.mode.native)
             }
 
             return result(score: native.score, quality: native.quality, policy: policy, recorder: recorder)
@@ -69,7 +69,7 @@ public enum PassiveLivenessEvaluator {
                 ok: { $0.ok },
                 detail: { "\($0.score.formatScore()) · quality \($0.quality.formatScore())" }
             ) {
-                FaceFullSDK.checkLivenessFrame(frame, face: face.native, mode: LivenessRunMode.native)
+                FaceFullSDK.checkLivenessFrame(frame, face: face.native, mode: policy.mode.native)
             }
 
             return result(score: native.score, quality: native.quality, policy: policy, recorder: recorder)

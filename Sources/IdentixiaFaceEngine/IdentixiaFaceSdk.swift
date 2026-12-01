@@ -146,11 +146,13 @@ public enum IdentixiaFaceSdk {
     public static func capabilities() -> SdkCapabilities {
         guard isEnginePresent else { return .none }
         let recognition = FaceFullSDK.allowsRecognition()
+        let liveness = FaceFullSDK.allowsLiveness()
         return SdkCapabilities(
             detection: true,
             recognition: recognition,
-            passiveLiveness: FaceFullSDK.allowsLiveness(),
-            tracking: recognition
+            passiveLiveness: liveness,
+            tracking: recognition,
+            activeLiveness: recognition && liveness
         )
     }
 

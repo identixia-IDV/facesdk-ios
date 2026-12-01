@@ -3,6 +3,7 @@ import Combine
 import IdentixiaFaceCamera
 import IdentixiaFaceEngine
 import SwiftUI
+import UIKit
 
 /// How a ready-made flow ends.
 ///
@@ -314,3 +315,476 @@ private struct ActiveLivenessFlowSurface: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
+
+// MARK: - Capture / liveness / verification flows
+
+/// A face the user captured, with the observation that was found in it.
+public struct CapturedFace {
+    public let image: UIImage
+    public let observation: FaceObservation?
+
+    public init(image: UIImage, observation: FaceObservation?) {
+        self.image = image
+        self.observation = observation
+    }
+}
+
+/// Live preview face count / timing for shutter-gated capture flows.
+final class FacePreviewScanner: ObservableObject {
+    @Published var faces: [FaceObservation] = []
+    @Published var frameSize: CGSize = .zero
+    @Published var detectMillis: Double = 0
+
+    private var options: DetectOptions
+
+    init(options: DetectOptions = .boxesOnly) {
+        self.options = options
+    }
+
+    func retune(_ options: DetectOptions) {
+        self.options = options
+    }
+
+    func onFrame(_ frame: AnalyzedFrame) {
+        let started = DispatchTime.now().uptimeNanoseconds
+        let detected = (try? IdentixiaFaceSdk.engineBlocking {
+            try FaceDetector.detectBlocking(frame.image, options: options)
+        }) ?? []
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+        let size = frame.uprightSize
+        DispatchQueue.main.async {
+            self.faces = detected
+            self.frameSize = size
+            self.detectMillis = ms
+        }
+    }
+}
+
+/// Capture one face.
+///
+/// The shutter stays disabled until the engine actually sees a single face, so the common
+/// failure — a capture with nobody in it, or with two people — is prevented rather than
+/// reported afterwards.
+public struct FaceCaptureFlow: View {
+
+    private let guidance: String
+    private let allowLensSwitch: Bool
+    private let onOutcome: (FaceFlowOutcome<CapturedFace>) -> Void
+
+    @StateObject private var permission = CameraPermission()
+    @StateObject private var scanner = FacePreviewScanner(options: .boxesOnly)
+    @State private var camera: FaceCameraController
+    @State private var lens: CameraLens
+    @State private var busy = false
+    @State private var sdkStatus: SdkStatus = IdentixiaFaceSdk.status
+
+    public init(
+        lens: CameraLens = .front,
+        guidance: String = "Centre your face in the frame",
+        allowLensSwitch: Bool = true,
+        onOutcome: @escaping (FaceFlowOutcome<CapturedFace>) -> Void
+    ) {
+        self.guidance = guidance
+        self.allowLensSwitch = allowLensSwitch
+        self.onOutcome = onOutcome
+        _lens = State(initialValue: lens)
+        _camera = State(initialValue: FaceCameraController(options: CameraOptions(lens: lens)))
+    }
+
+    public var body: some View {
+        captureShell(
+            permission: permission,
+            camera: camera,
+            lens: lens,
+            scanner: scanner,
+            busy: busy,
+            badge: {
+                switch scanner.faces.count {
+                case 0: return (guidance, nil as Verdict?)
+                case 1: return ("Ready · \(Int(scanner.detectMillis)) ms", .pass)
+                default: return ("\(scanner.faces.count) faces · one person please", .caution)
+                }
+            }(),
+            captureEnabled: permission.granted && !busy && scanner.faces.count == 1,
+            allowLensSwitch: allowLensSwitch,
+            onCapture: capture,
+            onFlip: flip
+        )
+        .ignoresSafeArea()
+        .onReceive(IdentixiaFaceSdk.statusPublisher) { sdkStatus = $0 }
+        .onChange(of: permission.granted) { _ in startIfPossible() }
+        .onChange(of: sdkStatus) { _ in startIfPossible() }
+        .onAppear { startIfPossible() }
+        .onDisappear { stop() }
+    }
+
+    private func startIfPossible() {
+        guard permission.granted, sdkStatus == .ready else { return }
+        let scanner = scanner
+        camera.setHandler { scanner.onFrame($0) }
+        camera.start()
+    }
+
+    private func stop() {
+        camera.setHandler(nil)
+        camera.stop()
+    }
+
+    private func flip() {
+        lens = lens.flipped
+        camera.setLens(lens)
+    }
+
+    private func capture() {
+        guard !busy else { return }
+        busy = true
+        camera.captureNextFrame { bitmap in
+            Task { @MainActor in
+                defer { busy = false }
+                guard let bitmap else {
+                    onOutcome(.failure(
+                        FaceSdkError(.cameraUnavailable, "The camera returned no frame"),
+                        "The camera returned no frame"
+                    ))
+                    return
+                }
+                let observation = try? await withFaceImage(bitmap) {
+                    try await FaceDetector.detectLargest($0, options: .full)
+                }
+                onOutcome(.success(CapturedFace(image: bitmap, observation: observation)))
+            }
+        }
+    }
+}
+
+/// Capture a face and score its liveness.
+///
+/// The preview scores continuously so the difference between a face and a photo of that face
+/// is visible while you hold one up; the shutter then runs the full check.
+public struct FaceLivenessFlow: View {
+
+    private let policy: LivenessPolicy
+    private let allowLensSwitch: Bool
+    private let onOutcome: (FaceFlowOutcome<LivenessResult>) -> Void
+
+    @StateObject private var permission = CameraPermission()
+    @StateObject private var scanner = FacePreviewScanner(options: .boxesOnly)
+    @State private var camera: FaceCameraController
+    @State private var lens: CameraLens
+    @State private var busy = false
+    @State private var sdkStatus: SdkStatus = IdentixiaFaceSdk.status
+
+    public init(
+        policy: LivenessPolicy = .default,
+        lens: CameraLens = .front,
+        allowLensSwitch: Bool = true,
+        onOutcome: @escaping (FaceFlowOutcome<LivenessResult>) -> Void
+    ) {
+        self.policy = policy
+        self.allowLensSwitch = allowLensSwitch
+        self.onOutcome = onOutcome
+        _lens = State(initialValue: lens)
+        _camera = State(initialValue: FaceCameraController(options: CameraOptions(lens: lens)))
+    }
+
+    public var body: some View {
+        let live = scanner.faces.first
+        captureShell(
+            permission: permission,
+            camera: camera,
+            lens: lens,
+            scanner: scanner,
+            busy: busy,
+            badge: {
+                if sdkStatus != .ready {
+                    return (IdentixiaFaceSdk.describe(sdkStatus), nil as Verdict?)
+                }
+                if live == nil {
+                    return ("Looking for a face", nil)
+                }
+                return ("1 face · \(Int(scanner.detectMillis)) ms", .pass)
+            }(),
+            captureEnabled: permission.granted && !busy && sdkStatus == .ready,
+            allowLensSwitch: allowLensSwitch,
+            onCapture: capture,
+            onFlip: flip
+        )
+        .ignoresSafeArea()
+        .onReceive(IdentixiaFaceSdk.statusPublisher) { sdkStatus = $0 }
+        .onChange(of: permission.granted) { _ in startIfPossible() }
+        .onChange(of: sdkStatus) { _ in startIfPossible() }
+        .onAppear { startIfPossible() }
+        .onDisappear { stop() }
+    }
+
+    private func startIfPossible() {
+        guard permission.granted, sdkStatus == .ready else { return }
+        let scanner = scanner
+        camera.setHandler { scanner.onFrame($0) }
+        camera.start()
+    }
+
+    private func stop() {
+        camera.setHandler(nil)
+        camera.stop()
+    }
+
+    private func flip() {
+        lens = lens.flipped
+        camera.setLens(lens)
+    }
+
+    private func capture() {
+        guard !busy else { return }
+        busy = true
+        camera.captureNextFrame { bitmap in
+            Task { @MainActor in
+                defer { busy = false }
+                guard let bitmap else {
+                    onOutcome(.failure(
+                        FaceSdkError(.cameraUnavailable, "The camera returned no frame"),
+                        "The camera returned no frame"
+                    ))
+                    return
+                }
+                do {
+                    let result = try await withFaceImage(bitmap) {
+                        try await PassiveLivenessEvaluator.evaluate($0, policy: policy)
+                    }
+                    onOutcome(.success(result))
+                } catch {
+                    onOutcome(error.asFaceFlowFailure())
+                }
+            }
+        }
+    }
+}
+
+/// Capture a face and verify it against one stored template.
+///
+/// With `requireLiveness` on, a probe that fails the liveness check never reaches the
+/// comparison — a presentation attack that matches is still an attack.
+public struct FaceVerificationFlow: View {
+
+    private let reference: FaceTemplate
+    private let policy: VerificationPolicy
+    private let livenessPolicy: LivenessPolicy
+    private let requireLiveness: Bool
+    private let profile: QualityProfile
+    private let allowLensSwitch: Bool
+    private let onOutcome: (FaceFlowOutcome<VerificationResult>) -> Void
+
+    @StateObject private var permission = CameraPermission()
+    @StateObject private var scanner: FacePreviewScanner
+    @State private var camera: FaceCameraController
+    @State private var lens: CameraLens
+    @State private var busy = false
+    @State private var sdkStatus: SdkStatus = IdentixiaFaceSdk.status
+
+    public init(
+        reference: FaceTemplate,
+        policy: VerificationPolicy = .default,
+        livenessPolicy: LivenessPolicy = .default,
+        requireLiveness: Bool = true,
+        profile: QualityProfile = .verification,
+        lens: CameraLens = .front,
+        allowLensSwitch: Bool = true,
+        onOutcome: @escaping (FaceFlowOutcome<VerificationResult>) -> Void
+    ) {
+        self.reference = reference
+        self.policy = policy
+        self.livenessPolicy = livenessPolicy
+        self.requireLiveness = requireLiveness
+        self.profile = profile
+        self.allowLensSwitch = allowLensSwitch
+        self.onOutcome = onOutcome
+        _lens = State(initialValue: lens)
+        _camera = State(initialValue: FaceCameraController(options: CameraOptions(lens: lens)))
+        _scanner = StateObject(wrappedValue: FacePreviewScanner(
+            options: DetectOptions(wantLiveness: requireLiveness, wantQuality: true)
+        ))
+    }
+
+    public var body: some View {
+        captureShell(
+            permission: permission,
+            camera: camera,
+            lens: lens,
+            scanner: scanner,
+            busy: busy,
+            badge: {
+                if scanner.faces.isEmpty {
+                    return ("Centre your face in the frame", nil as Verdict?)
+                }
+                return ("Hold still · \(Int(scanner.detectMillis)) ms", .pass)
+            }(),
+            boxes: scanner.faces.map { face in
+                PreviewBox(bounds: face.bounds, verdict: verdict(for: face))
+            },
+            captureEnabled: permission.granted && !busy && sdkStatus == .ready,
+            allowLensSwitch: allowLensSwitch,
+            onCapture: capture,
+            onFlip: flip
+        )
+        .ignoresSafeArea()
+        .onReceive(IdentixiaFaceSdk.statusPublisher) { sdkStatus = $0 }
+        .onChange(of: permission.granted) { _ in startIfPossible() }
+        .onChange(of: sdkStatus) { _ in startIfPossible() }
+        .onAppear { startIfPossible() }
+        .onDisappear { stop() }
+    }
+
+    private func verdict(for face: FaceObservation) -> Verdict {
+        guard requireLiveness else { return .pass }
+        if face.livenessScore.isNaN { return .unknown }
+        return face.livenessScore >= livenessPolicy.liveThreshold ? .pass : .fail
+    }
+
+    private func startIfPossible() {
+        guard permission.granted, sdkStatus == .ready else { return }
+        let scanner = scanner
+        camera.setHandler { scanner.onFrame($0) }
+        camera.start()
+    }
+
+    private func stop() {
+        camera.setHandler(nil)
+        camera.stop()
+    }
+
+    private func flip() {
+        lens = lens.flipped
+        camera.setLens(lens)
+    }
+
+    private func capture() {
+        guard !busy else { return }
+        busy = true
+        camera.captureNextFrame { bitmap in
+            Task { @MainActor in
+                defer { busy = false }
+                guard let bitmap else {
+                    onOutcome(.failure(
+                        FaceSdkError(.cameraUnavailable, "The camera returned no frame"),
+                        "The camera returned no frame"
+                    ))
+                    return
+                }
+                do {
+                    let result = try await withFaceImage(bitmap) { image -> VerificationResult in
+                        if requireLiveness {
+                            let liveness = try await PassiveLivenessEvaluator.evaluate(
+                                image,
+                                policy: livenessPolicy
+                            )
+                            if !liveness.isLive {
+                                return VerificationResult(
+                                    decision: .inconclusive,
+                                    similarityScore: -1,
+                                    appliedThreshold: policy.matchThreshold,
+                                    policyId: policy.policyId,
+                                    report: liveness.report
+                                )
+                            }
+                        }
+                        return try await FaceRecognizer.verify(
+                            image,
+                            against: reference,
+                            policy: policy,
+                            profile: profile
+                        )
+                    }
+                    onOutcome(.success(result))
+                } catch {
+                    onOutcome(error.asFaceFlowFailure())
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Shared capture chrome
+
+private func captureShell(
+    permission: CameraPermission,
+    camera: FaceCameraController,
+    lens: CameraLens,
+    scanner: FacePreviewScanner,
+    busy: Bool,
+    badge: (text: String, verdict: Verdict?),
+    boxes: [PreviewBox] = [],
+    captureEnabled: Bool,
+    allowLensSwitch: Bool,
+    onCapture: @escaping () -> Void,
+    onFlip: @escaping () -> Void
+) -> some View {
+    VStack(spacing: 0) {
+        CameraSurface(
+            controller: camera,
+            reticle: .oval,
+            boxes: boxes.isEmpty
+                ? scanner.faces.map { PreviewBox(bounds: $0.bounds, verdict: .pass) }
+                : boxes,
+            frameSize: scanner.frameSize,
+            mirrored: lens == .front
+        ) {
+            if permission.granted {
+                VStack {
+                    HStack {
+                        if let verdict = badge.verdict {
+                            StatusPill(badge.text, verdict: verdict)
+                        } else {
+                            Text(badge.text)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(.black.opacity(0.45), in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        Spacer()
+                    }
+                    .padding(16)
+                    Spacer()
+                    if busy {
+                        ProgressView()
+                            .tint(.white)
+                            .padding(.bottom, 12)
+                    }
+                }
+            } else {
+                CameraBlockedPanel(onRequest: permission.request)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+        CameraDock(
+            onCapture: onCapture,
+            captureEnabled: captureEnabled,
+            busy: busy,
+            onSwitchCamera: allowLensSwitch ? onFlip : nil
+        )
+        .background(Brand.cameraBackdrop)
+    }
+}
+
+private func withFaceImage<T>(
+    _ bitmap: UIImage,
+    _ body: (FaceImage) async throws -> T
+) async throws -> T {
+    let image = try FaceImage(uiImage: bitmap)
+    defer { image.close() }
+    return try await body(image)
+}
+
+private extension Error {
+    func asFaceFlowFailure<T>() -> FaceFlowOutcome<T> {
+        if let error = self as? FaceSdkError {
+            return .failure(error, error.message)
+        }
+        return .failure(
+            FaceSdkError(.internalError, localizedDescription),
+            localizedDescription
+        )
+    }
+}
+
