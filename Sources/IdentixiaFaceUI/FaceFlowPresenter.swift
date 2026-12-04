@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import UIKit
+import IdentixiaFaceCamera
 import IdentixiaFaceEngine
 
 /// Serialises a flow outcome to the JSON envelope the cross-platform binders forward
@@ -18,10 +19,10 @@ public enum FaceFlowJSON {
         encode(["status": "cancelled"])
     }
 
-    public static func failure(_ error: FaceSdkError, _ message: String) -> String {
+    public static func failure(_ error: FaceSdkErrorCode, _ message: String) -> String {
         encode([
             "status": "failure",
-            "error": String(describing: error),
+            "error": error.rawValue,
             "message": message,
         ])
     }
@@ -235,8 +236,8 @@ public enum FaceFlowPresenter {
                         ))
                     case .cancelled:
                         settle(FaceFlowJSON.cancelled())
-                    case .failure(let error, let message):
-                        settle(FaceFlowJSON.failure(error, message))
+                    case .failure(_, let message):
+                        settle(FaceFlowJSON.failure(.internalError, message))
                     }
                 }
             )
@@ -249,9 +250,14 @@ public enum FaceFlowPresenter {
         let nav = UINavigationController(rootViewController: hosting)
         nav.modalPresentationStyle = .fullScreen
         hosting.navigationItem.leftBarButtonItem = UIBarButtonItem(
-            barButtonSystemItem: .cancel,
-            primaryAction: UIAction { _ in settle(FaceFlowJSON.cancelled()) }
+            title: "Cancel",
+            style: .plain,
+            target: nil,
+            action: nil
         )
+        hosting.navigationItem.leftBarButtonItem?.primaryAction = UIAction { _ in
+            settle(FaceFlowJSON.cancelled())
+        }
         box.controller = nav
         presenter.present(nav, animated: true)
     }
@@ -272,7 +278,7 @@ public enum FaceFlowPresenter {
         switch outcome {
         case .success(let value): return onSuccess(value)
         case .cancelled: return FaceFlowJSON.cancelled()
-        case .failure(let error, let message): return FaceFlowJSON.failure(error, message)
+        case .failure(let error, let message): return FaceFlowJSON.failure(error.code, message)
         }
     }
 
